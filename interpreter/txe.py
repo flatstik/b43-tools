@@ -338,7 +338,11 @@ AIFS_US = 16 + 2 * 9            # SIFS and AIFSN 2 short slots; no backoff model
 COND_TX_NOW = 0x20
 TXE40_AUX_MODE, TXE40_AUX_BLOCK = 0x00E0, 0x00C0  # 0x0060 from the initvals sends
 WATCHED40 = (SPR_TXE40_FIFO, SPR_TXE40_CMD, SPR_TXSTAT40_CMD, SPR_TXSTAT40_DATA, SPR_TXE40_SEND,
-             SPR_TXE40_LENCALC, SPR_WEP_CTL)
+             SPR_TXE40_LENCALC, SPR_WEP_CTL, SPR_TXE40_SHM)
+# A read's last bytes reach shared memory after its end shows (COND_TX_BUSY
+# and the go bit clear): measured on the RT-AC56U's BCM4352, the length of
+# the tail and its delay not (both set here). See TxEngine40.tick().
+COPY_TAIL_BYTES, COPY_TAIL_US = 4, 10
 
 
 class TxEngine40(TxEngine):
@@ -382,6 +386,7 @@ class TxEngine40(TxEngine):
         self.marked = [set() for _ in range(FIFOS)]  # in-flight MPDUs a response acknowledged
         self.acked = 0              # the MPDUs the last block ack update acknowledged, a bitmap
         self.tried = 0              # the MPDUs in flight at the last consume
+        self.tail = None            # a read's last bytes still on their way: [clock due, SHM byte address, bytes]
 
     def publish(self):
         spr = self.chip.m.spr
@@ -445,8 +450,13 @@ class TxEngine40(TxEngine):
             if self.package == 2 and self.slot < 0:
                 self.close_entry()
             return
+        if n == SPR_TXE40_SHM:
+            if self.tail is not None:
+                self.tail[1] = value & 0xFFFF   # a new destination takes the bytes still to land
+            return
         if n != SPR_TXE40_CMD or not value & TXE40_GO:
             return
+        self.land_tail()
         q = self.fifos[self.cur] if self.cur is not None and self.cur < FIFOS else []
         if not q:
             return
@@ -459,23 +469,52 @@ class TxEngine40(TxEngine):
         chunk = frame[start:start + count]
         shm = c.m.shm
         addr = spr.get(SPR_TXE40_SHM, 0)
-        for i in range(0, len(chunk), 2):
-            w = chunk[i] | (chunk[i + 1] << 8 if i + 1 < len(chunk) else 0)
-            shm[((addr + i) >> 1) & (len(shm) - 1)] = w
+        head = max(0, len(chunk) - COPY_TAIL_BYTES) & ~1
+        self.write_shm(addr, chunk[:head])
         self.busy_until = c.clock + c.rxe._clock(1 + len(chunk) / COPY_BYTES_PER_US)
+        if head < len(chunk):
+            self.tail = [self.busy_until + c.rxe._clock(COPY_TAIL_US), addr + head, chunk[head:]]
         self.log.append((c.clock, f"FIFO {self.cur} [{start}:+{count}] -> SHM {addr:#06x}, "
                                   f"command {value:#06x}"))
+
+    def write_shm(self, addr, data):
+        shm = self.chip.m.shm
+        for i in range(0, len(data), 2):
+            w = data[i] | (data[i + 1] << 8 if i + 1 < len(data) else 0)
+            shm[((addr + i) >> 1) & (len(shm) - 1)] = w
+
+    def land_tail(self):
+        if self.tail is not None:
+            _, addr, data = self.tail
+            self.tail = None
+            self.write_shm(addr, data)
+
+    def next_clock(self):
+        due = [t for t in (super().next_clock(), self.tail and self.tail[0]) if t is not None]
+        return min(due) if due else None
 
     def tick(self):
         """The copy's end also clears the go bit (15) of the read command in
         SPR 0x093: on the RT-AC56U's BCM4352 a read left 0x0180 / 0x0580
         there once done (MMIO 0x526 sampled under 784.2's ucode42 and under
-        the open ucode), so a ucode polling bit 15 for the end sees it."""
+        the open ucode), so a ucode polling bit 15 for the end sees it.
+
+        The end shows before the read's last bytes are in shared memory, and
+        a write of SPR 0x097 before they land sends them to the address
+        written. On the chip, with a frame's 106 header bytes copied to 0x0A64,
+        a write of 0x0A64 (the same value) right after COND_TX_COPYING
+        cleared stopped TX at the first frame written so (the TX counter
+        frozen from then on); the same write 20 us later, or a write of an
+        address nothing reads before the next copy (0x0C94), let every frame
+        go out. A wait for the go bit to clear did not help. Here the last COPY_TAIL_BYTES land
+        COPY_TAIL_US after the end."""
         was = self.busy_until
         super().tick()
         if was is not None and self.busy_until is None:
             spr = self.chip.m.spr
             spr[SPR_TXE40_CMD] = spr.get(SPR_TXE40_CMD, 0) & ~TXE40_GO
+        if self.tail is not None and self.chip.clock >= self.tail[0]:
+            self.land_tail()
 
     def aggregate(self, fifo):
         """The frame handed over and the ones after it that the AQM takes, up
