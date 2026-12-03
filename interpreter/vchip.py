@@ -758,6 +758,12 @@ class Chip:
     def tx_schedule(self, loc, old, new):
         ifs, start, done = self.tx
         if loc == ("spr", SPR_TXE0_CTL) and new & 1 and not old & 1:
+            # corerev 40+: a handed-over frame's contention (the queued
+            # value, 0x4C1D) is txe.py's (TxEngine40.contend: AIFS after
+            # the hand-over, withdrawn by a bit-0 clear); other values
+            # (a response's 0x4021) start here as before
+            if self.hw.corerev >= 40 and new & txe.TXE40_CTL_QUEUED == txe.TXE40_CTL_QUEUED:
+                return
             self.pending.append((self.steps + ifs, COND_TX_NOW))
         elif self.hw.tx_go and loc == ("spr", self.hw.tx_go.spr) and \
                 new & self.hw.tx_go.bits == self.hw.tx_go.bits:
